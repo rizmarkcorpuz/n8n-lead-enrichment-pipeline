@@ -1,0 +1,263 @@
+{
+  "name": "Lead Enrichment Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead-inbound",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "a1b2c3d4-0001-0001-0001-000000000001",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [240, 300],
+      "webhookId": "lead-inbound-hook"
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.hunter.io/v2/email-verifier?email={{ $json[\"email\"] }}&api_key={{ $env[\"HUNTER_API_KEY\"] }}",
+        "options": {
+          "timeout": 10000
+        },
+        "headerParameters": {
+          "parameters": []
+        }
+      },
+      "id": "a1b2c3d4-0002-0002-0002-000000000002",
+      "name": "Hunter.io Email Verify",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 3,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "functionCode": "// Lead Scoring Logic\n// Inputs: webhook body merged with Hunter.io verification result\n\nconst lead = items[0].json;\nconst hunterData = items[0].json.data || {};\n\nlet score = 0;\nconst reasons = [];\n\n// Email quality from Hunter.io\nconst emailStatus = hunterData.status;\nif (emailStatus === 'valid') {\n  score += 30;\n  reasons.push('Valid email (+30)');\n} else if (emailStatus === 'accept_all') {\n  score += 15;\n  reasons.push('Accept-all email (+15)');\n} else {\n  score -= 10;\n  reasons.push('Unverified email (-10)');\n}\n\n// Company size scoring\nconst companySize = lead.company_size || lead.companySize || '';\nif (['201-500', '501-1000', '1001-5000', '5001-10000', '10001+'].includes(companySize)) {\n  score += 25;\n  reasons.push('Enterprise company size (+25)');\n} else if (['51-200'].includes(companySize)) {\n  score += 15;\n  reasons.push('Mid-market company size (+15)');\n} else if (['11-50'].includes(companySize)) {\n  score += 8;\n  reasons.push('SMB company size (+8)');\n}\n\n// Job title scoring\nconst title = (lead.job_title || lead.jobTitle || '').toLowerCase();\nconst executiveTitles = ['ceo', 'cto', 'coo', 'cfo', 'vp', 'vice president', 'director', 'head of', 'chief'];\nconst managerTitles = ['manager', 'lead', 'senior', 'principal'];\nif (executiveTitles.some(t => title.includes(t))) {\n  score += 30;\n  reasons.push('Executive/Decision-maker title (+30)');\n} else if (managerTitles.some(t => title.includes(t))) {\n  score += 15;\n  reasons.push('Manager-level title (+15)');\n} else {\n  score += 5;\n  reasons.push('Individual contributor (+5)');\n}\n\n// Industry scoring\nconst industry = (lead.industry || '').toLowerCase();\nconst highValueIndustries = ['technology', 'software', 'saas', 'finance', 'fintech', 'healthcare', 'ecommerce'];\nif (highValueIndustries.some(i => industry.includes(i))) {\n  score += 15;\n  reasons.push('High-value industry (+15)');\n}\n\n// Source channel scoring\nconst source = (lead.source || '').toLowerCase();\nif (source === 'demo_request' || source === 'contact_sales') {\n  score += 20;\n  reasons.push('High-intent source (+20)');\n} else if (source === 'webinar' || source === 'whitepaper') {\n  score += 10;\n  reasons.push('Mid-intent source (+10)');\n}\n\n// Clamp score to 0-100\nscore = Math.min(100, Math.max(0, score));\n\nreturn [{\n  json: {\n    ...lead,\n    enrichment: {\n      emailVerification: hunterData,\n      score,\n      scoreReasons: reasons,\n      tier: score >= 70 ? 'HOT' : score >= 40 ? 'WARM' : 'COLD',\n      enrichedAt: new Date().toISOString()\n    }\n  }\n}];"
+      },
+      "id": "a1b2c3d4-0003-0003-0003-000000000003",
+      "name": "Score Lead",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json[\"enrichment\"][\"score\"] }}",
+              "operation": "largerEqual",
+              "value2": 70
+            }
+          ]
+        }
+      },
+      "id": "a1b2c3d4-0004-0004-0004-000000000004",
+      "name": "Score >= 70?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "resource": "contact",
+        "operation": "create",
+        "additionalFields": {
+          "email": "={{ $json[\"email\"] }}",
+          "firstName": "={{ $json[\"first_name\"] }}",
+          "lastName": "={{ $json[\"last_name\"] }}",
+          "phone": "={{ $json[\"phone\"] }}",
+          "company": "={{ $json[\"company\"] }}",
+          "website": "={{ $json[\"website\"] }}",
+          "jobtitle": "={{ $json[\"job_title\"] }}",
+          "lifecyclestage": "lead",
+          "hs_lead_status": "NEW"
+        }
+      },
+      "id": "a1b2c3d4-0005-0005-0005-000000000005",
+      "name": "HubSpot Create Contact",
+      "type": "n8n-nodes-base.hubspot",
+      "typeVersion": 2,
+      "position": [1120, 180],
+      "credentials": {
+        "hubspotOAuth2Api": {
+          "id": "hubspot-creds",
+          "name": "HubSpot OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "webhook",
+        "resource": "message",
+        "operation": "post",
+        "channel": "#hot-leads",
+        "text": "=:fire: *HOT LEAD ALERT* :fire:\n\n*Name:* {{ $json[\"first_name\"] }} {{ $json[\"last_name\"] }}\n*Email:* {{ $json[\"email\"] }}\n*Company:* {{ $json[\"company\"] }}\n*Title:* {{ $json[\"job_title\"] }}\n*Score:* {{ $json[\"enrichment\"][\"score\"] }}/100 ({{ $json[\"enrichment\"][\"tier\"] }})\n\n*Score Breakdown:*\n{{ $json[\"enrichment\"][\"scoreReasons\"].join('\\n') }}\n\n*Email Verified:* {{ $json[\"enrichment\"][\"emailVerification\"][\"status\"] }}\n*Source:* {{ $json[\"source\"] }}\n*Enriched At:* {{ $json[\"enrichment\"][\"enrichedAt\"] }}\n\n<https://app.hubspot.com/contacts|View in HubSpot>",
+        "otherOptions": {
+          "unfurl_links": false
+        }
+      },
+      "id": "a1b2c3d4-0006-0006-0006-000000000006",
+      "name": "Slack Hot Lead Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2,
+      "position": [1340, 180],
+      "credentials": {
+        "slackApi": {
+          "id": "slack-creds",
+          "name": "Slack Webhook"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'accepted', score: $json[\"enrichment\"][\"score\"], tier: $json[\"enrichment\"][\"tier\"], contact_id: $json[\"hs_contact_id\"] }) }}"
+      },
+      "id": "a1b2c3d4-0007-0007-0007-000000000007",
+      "name": "Respond HubSpot OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1560, 180]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://rest.gohighlevel.com/v1/contacts/",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env[\"GHL_API_KEY\"] }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={\n  \"firstName\": \"{{ $json['first_name'] }}\",\n  \"lastName\": \"{{ $json['last_name'] }}\",\n  \"email\": \"{{ $json['email'] }}\",\n  \"phone\": \"{{ $json['phone'] }}\",\n  \"companyName\": \"{{ $json['company'] }}\",\n  \"website\": \"{{ $json['website'] }}\",\n  \"source\": \"n8n-enrichment-pipeline\",\n  \"tags\": [\"enriched\", \"{{ $json['enrichment']['tier'].toLowerCase() }}-lead\"],\n  \"customField\": {\n    \"lead_score\": {{ $json['enrichment']['score'] }},\n    \"email_verified\": \"{{ $json['enrichment']['emailVerification']['status'] }}\"\n  }\n}"
+      },
+      "id": "a1b2c3d4-0008-0008-0008-000000000008",
+      "name": "GHL Create Contact (Fallback)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 3,
+      "position": [1120, 420]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'queued', score: $json[\"enrichment\"][\"score\"], tier: $json[\"enrichment\"][\"tier\"], routed_to: 'ghl' }) }}"
+      },
+      "id": "a1b2c3d4-0009-0009-0009-000000000009",
+      "name": "Respond GHL OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1340, 420]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Hunter.io Email Verify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hunter.io Email Verify": {
+      "main": [
+        [
+          {
+            "node": "Score Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score Lead": {
+      "main": [
+        [
+          {
+            "node": "Score >= 70?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score >= 70?": {
+      "main": [
+        [
+          {
+            "node": "HubSpot Create Contact",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "GHL Create Contact (Fallback)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot Create Contact": {
+      "main": [
+        [
+          {
+            "node": "Slack Hot Lead Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack Hot Lead Alert": {
+      "main": [
+        [
+          {
+            "node": "Respond HubSpot OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GHL Create Contact (Fallback)": {
+      "main": [
+        [
+          {
+            "node": "Respond GHL OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "versionId": "1.0.0",
+  "id": "lead-enrichment-pipeline-v1",
+  "tags": ["lead-gen", "enrichment", "hubspot", "slack"]
+}

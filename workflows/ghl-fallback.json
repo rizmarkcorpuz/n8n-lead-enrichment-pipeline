@@ -1,0 +1,278 @@
+{
+  "name": "GHL Lead Routing (Fallback / Warm Leads)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead-ghl-route",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "b2c3d4e5-0001-0001-0001-100000000001",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [240, 300],
+      "webhookId": "lead-ghl-hook"
+    },
+    {
+      "parameters": {
+        "functionCode": "// Prepare & normalize payload for GHL API\nconst lead = items[0].json;\n\nconst score = lead.enrichment?.score ?? 0;\nconst tier = lead.enrichment?.tier ?? 'COLD';\n\n// Map tags based on tier and source\nconst tags = ['n8n-enriched', `${tier.toLowerCase()}-lead`];\nif (lead.source) tags.push(`source-${lead.source.toLowerCase().replace(/\\s+/g, '-')}`);\n\nreturn [{\n  json: {\n    ...lead,\n    ghl_payload: {\n      firstName: lead.first_name || '',\n      lastName: lead.last_name || '',\n      email: lead.email || '',\n      phone: lead.phone || '',\n      companyName: lead.company || '',\n      website: lead.website || '',\n      source: 'n8n-lead-pipeline',\n      tags,\n      customFields: [\n        { id: 'lead_score', value: String(score) },\n        { id: 'lead_tier', value: tier },\n        { id: 'email_verification_status', value: lead.enrichment?.emailVerification?.status || 'unknown' },\n        { id: 'enriched_at', value: lead.enrichment?.enrichedAt || new Date().toISOString() }\n      ]\n    }\n  }\n}];"
+      },
+      "id": "b2c3d4e5-0002-0002-0002-100000000002",
+      "name": "Prepare GHL Payload",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 1,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://rest.gohighlevel.com/v1/contacts/",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env[\"GHL_API_KEY\"] }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "Version",
+              "value": "2021-07-28"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json[\"ghl_payload\"]) }}",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "fullResponse": true
+            }
+          }
+        }
+      },
+      "id": "b2c3d4e5-0003-0003-0003-100000000003",
+      "name": "GHL Create Contact",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 3,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "number": [
+            {
+              "value1": "={{ $json[\"statusCode\"] }}",
+              "operation": "equal",
+              "value2": 200
+            }
+          ]
+        }
+      },
+      "id": "b2c3d4e5-0004-0004-0004-100000000004",
+      "name": "Contact Created?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://rest.gohighlevel.com/v1/contacts/{{ $json[\"body\"][\"contact\"][\"id\"] }}/notes",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env[\"GHL_API_KEY\"] }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={\n  \"body\": \"Lead enriched via n8n pipeline.\\nScore: {{ $node['Score Lead'].json['enrichment']['score'] }}/100\\nTier: {{ $node['Score Lead'].json['enrichment']['tier'] }}\\nEmail Verified: {{ $node['Score Lead'].json['enrichment']['emailVerification']['status'] }}\\n\\nScore Reasons:\\n{{ $node['Score Lead'].json['enrichment']['scoreReasons'].join('\\\\n') }}\\n\\nEnriched At: {{ $node['Score Lead'].json['enrichment']['enrichedAt'] }}\"\n}"
+      },
+      "id": "b2c3d4e5-0005-0005-0005-100000000005",
+      "name": "GHL Add Enrichment Note",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 3,
+      "position": [1120, 180]
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "=https://rest.gohighlevel.com/v1/contacts/{{ $json[\"body\"][\"contact\"][\"id\"] }}/pipelines/stages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env[\"GHL_API_KEY\"] }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={\n  \"pipelineId\": \"{{ $env['GHL_PIPELINE_ID'] }}\",\n  \"stageId\": \"{{ $env['GHL_STAGE_NEW_LEAD'] }}\"\n}"
+      },
+      "id": "b2c3d4e5-0006-0006-0006-100000000006",
+      "name": "GHL Assign Pipeline Stage",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 3,
+      "position": [1120, 420]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env[\"SLACK_WEBHOOK_URL\"] }}",
+        "sendBody": true,
+        "contentType": "json",
+        "body": "={\n  \"text\": \":warning: *GHL Lead Routed (WARM/COLD)*\",\n  \"blocks\": [\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \":bust_in_silhouette: *{{ $node['Webhook Trigger'].json['first_name'] }} {{ $node['Webhook Trigger'].json['last_name'] }}*\\n*Company:* {{ $node['Webhook Trigger'].json['company'] }}\\n*Email:* {{ $node['Webhook Trigger'].json['email'] }}\\n*Score:* {{ $node['Score Lead'].json['enrichment']['score'] }}/100 ({{ $node['Score Lead'].json['enrichment']['tier'] }})\\n*GHL Contact ID:* {{ $json['body']['contact']['id'] }}\"\n      }\n    }\n  ]\n}"
+      },
+      "id": "b2c3d4e5-0007-0007-0007-100000000007",
+      "name": "Slack GHL Notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 3,
+      "position": [1340, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'routed_to_ghl', ghl_contact_id: $json[\"body\"][\"contact\"][\"id\"], tier: $node['Score Lead'].json['enrichment']['tier'], score: $node['Score Lead'].json['enrichment']['score'] }) }}"
+      },
+      "id": "b2c3d4e5-0008-0008-0008-100000000008",
+      "name": "Respond Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1560, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseCode": 500,
+        "responseBody": "={{ JSON.stringify({ status: 'error', message: 'GHL contact creation failed', statusCode: $json[\"statusCode\"] }) }}"
+      },
+      "id": "b2c3d4e5-0009-0009-0009-100000000009",
+      "name": "Respond Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [1120, 600]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Prepare GHL Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare GHL Payload": {
+      "main": [
+        [
+          {
+            "node": "GHL Create Contact",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GHL Create Contact": {
+      "main": [
+        [
+          {
+            "node": "Contact Created?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Contact Created?": {
+      "main": [
+        [
+          {
+            "node": "GHL Add Enrichment Note",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "GHL Assign Pipeline Stage",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GHL Add Enrichment Note": {
+      "main": [
+        [
+          {
+            "node": "Slack GHL Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GHL Assign Pipeline Stage": {
+      "main": [
+        [
+          {
+            "node": "Slack GHL Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack GHL Notification": {
+      "main": [
+        [
+          {
+            "node": "Respond Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "versionId": "1.0.0",
+  "id": "ghl-fallback-pipeline-v1",
+  "tags": ["lead-gen", "enrichment", "gohighlevel", "slack"]
+}
